@@ -35,6 +35,8 @@ class ResearchRequest(BaseModel):
 
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
+DEFAULT_MODEL = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+FALLBACK_MODEL = "openrouter/free"
 
 
 async def ask_llm(role: str, prompt: str, max_tokens: int = 1500) -> str:
@@ -45,6 +47,8 @@ async def ask_llm(role: str, prompt: str, max_tokens: int = 1500) -> str:
         last_error = "unknown error"
         async with httpx.AsyncClient(timeout=120.0) as client:
             for attempt in range(1, MAX_ATTEMPTS + 1):
+                # Last attempt falls back to the generic free router.
+                model = os.getenv("OPENROUTER_MODEL", DEFAULT_MODEL) if attempt < MAX_ATTEMPTS else FALLBACK_MODEL
                 try:
                     r = await client.post(
                         "https://openrouter.ai/api/v1/chat/completions",
@@ -54,7 +58,7 @@ async def ask_llm(role: str, prompt: str, max_tokens: int = 1500) -> str:
                             "X-Title": "AI Research Assistant",
                         },
                         json={
-                            "model": "openrouter/free",
+                            "model": model,
                             "max_tokens": max_tokens * attempt,  # grow budget if a reasoning model ran dry
                             "messages": [
                                 {"role": "system", "content": f"You are a {role}."},

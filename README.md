@@ -66,6 +66,7 @@ Open `http://localhost:5173`. By default, the frontend connects to `http://local
 | Variable | Used by | Purpose | Default |
 | --- | --- | --- | --- |
 | `OPENROUTER_API_KEY` | Backend | Enables live model responses | Demo mode when unset |
+| `OPENROUTER_MODEL` | Backend | Model used for live responses | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` |
 | `ALLOWED_ORIGINS` | Backend | Comma-separated allowed browser origins | Local Vite origins |
 | `VITE_API_URL` | Frontend | Backend base URL, without a trailing slash | `http://localhost:8000` |
 
