@@ -37,7 +37,7 @@ RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
 
 
-async def ask_llm(role: str, prompt: str, max_tokens: int = 700) -> str:
+async def ask_llm(role: str, prompt: str, max_tokens: int = 1500) -> str:
     """Calls OpenRouter's free model router if a key is set; otherwise returns a demo response."""
     openrouter_key = os.getenv("OPENROUTER_API_KEY")
 
@@ -55,7 +55,7 @@ async def ask_llm(role: str, prompt: str, max_tokens: int = 700) -> str:
                         },
                         json={
                             "model": "openrouter/free",
-                            "max_tokens": max_tokens,
+                            "max_tokens": max_tokens * attempt,  # grow budget if a reasoning model ran dry
                             "messages": [
                                 {"role": "system", "content": f"You are a {role}."},
                                 {"role": "user", "content": prompt},
@@ -66,13 +66,17 @@ async def ask_llm(role: str, prompt: str, max_tokens: int = 700) -> str:
                     last_error = f"network error: {e or type(e).__name__}"
                 else:
                     if not r.is_error:
+                        answer, info = None, ""
                         try:
-                            answer = r.json()["choices"][0]["message"]["content"]
+                            data = r.json()
+                            choice = data["choices"][0]
+                            answer = (choice["message"].get("content") or "").strip()
+                            info = f" (model={data.get('model')}, finish_reason={choice.get('finish_reason')})"
                         except (ValueError, KeyError, IndexError, TypeError):
-                            answer = None
+                            pass
                         if answer:
                             return answer
-                        last_error = f"no text returned for the {role} response"
+                        last_error = f"no text returned for the {role} response{info}"
                     else:
                         try:
                             detail = r.json().get("error", {}).get("message", r.text)
@@ -115,7 +119,7 @@ async def run_agents(job_id: str, topic: str) -> None:
             report = await ask_llm(
                 "Report Writer",
                 f"Write a clean Markdown report on '{topic}' using:\n{notes}\n\n{analysis}",
-                max_tokens=1400,
+                max_tokens=2500,
             )
         else:
             report = (
