@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import api, { API_BASE_URL } from "./api";
 import TopicForm from "./components/TopicForm";
 import AgentStatus from "./components/AgentStatus";
@@ -16,7 +16,17 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
+  const sseRef = useRef(null);
+
+  const closeStream = () => {
+    sseRef.current?.close();
+    sseRef.current = null;
+  };
+
+  useEffect(() => closeStream, []);
+
   const startResearch = async (topic) => {
+    closeStream();
     setLoading(true);
     setReport("");
     setError("");
@@ -25,6 +35,14 @@ export default function App() {
     try {
       const { data } = await api.post("/api/research", { topic });
       const sse = new EventSource(`${API_BASE_URL}/api/research/${data.job_id}/stream`);
+      sseRef.current = sse;
+      let finished = false;
+      const finish = () => {
+        finished = true;
+        setLoading(false);
+        sse.close();
+        if (sseRef.current === sse) sseRef.current = null;
+      };
 
       sse.addEventListener("agent_update", (e) => {
         const update = JSON.parse(e.data);
@@ -35,21 +53,20 @@ export default function App() {
 
       sse.addEventListener("completed", (e) => {
         setReport(JSON.parse(e.data).report);
-        setLoading(false);
-        sse.close();
+        finish();
       });
 
       sse.addEventListener("error_event", (e) => {
         const payload = JSON.parse(e.data);
         setError(payload.message || "Research failed. Check the backend logs.");
-        setLoading(false);
-        sse.close();
+        finish();
       });
 
       sse.onerror = () => {
+        if (finished) return;
         setError("Lost connection to the backend while generating the report.");
-        setLoading(false);
-        sse.close();
+        setAgents((prev) => prev.map((a) => (a.status === "running" ? { ...a, status: "error" } : a)));
+        finish();
       };
     } catch (e) {
       const detail = e.response?.data?.detail;

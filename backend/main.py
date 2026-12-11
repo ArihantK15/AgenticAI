@@ -24,43 +24,66 @@ app.add_middleware(
 )
 
 jobs: dict[str, asyncio.Queue] = {}
+background_tasks: set[asyncio.Task] = set()
+JOB_TTL_SECONDS = 300
+HEARTBEAT_SECONDS = 15
 
 
 class ResearchRequest(BaseModel):
     topic: str
 
 
-async def ask_llm(role: str, prompt: str) -> str:
+RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 3
+
+
+async def ask_llm(role: str, prompt: str, max_tokens: int = 700) -> str:
     """Calls OpenRouter's free model router if a key is set; otherwise returns a demo response."""
     openrouter_key = os.getenv("OPENROUTER_API_KEY")
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        if openrouter_key:
-            r = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {openrouter_key}",
-                    "HTTP-Referer": "http://localhost:5173",
-                    "X-Title": "AI Research Assistant",
-                },
-                json={
-                    "model": "openrouter/free",
-                    "messages": [
-                        {"role": "system", "content": f"You are a {role}."},
-                        {"role": "user", "content": prompt},
-                    ],
-                },
-            )
-            if r.is_error:
+    if openrouter_key:
+        last_error = "unknown error"
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            for attempt in range(1, MAX_ATTEMPTS + 1):
                 try:
-                    detail = r.json().get("error", {}).get("message", r.text)
-                except ValueError:
-                    detail = r.text
-                raise RuntimeError(f"OpenRouter API returned HTTP {r.status_code}: {detail[:1000]}")
-            answer = r.json().get("choices", [{}])[0].get("message", {}).get("content")
-            if not answer:
-                raise RuntimeError(f"OpenRouter returned no text for the {role} response.")
-            return answer
+                    r = await client.post(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {openrouter_key}",
+                            "HTTP-Referer": "http://localhost:5173",
+                            "X-Title": "AI Research Assistant",
+                        },
+                        json={
+                            "model": "openrouter/free",
+                            "max_tokens": max_tokens,
+                            "messages": [
+                                {"role": "system", "content": f"You are a {role}."},
+                                {"role": "user", "content": prompt},
+                            ],
+                        },
+                    )
+                except httpx.HTTPError as e:
+                    last_error = f"network error: {e or type(e).__name__}"
+                else:
+                    if not r.is_error:
+                        try:
+                            answer = r.json()["choices"][0]["message"]["content"]
+                        except (ValueError, KeyError, IndexError, TypeError):
+                            answer = None
+                        if answer:
+                            return answer
+                        last_error = f"no text returned for the {role} response"
+                    else:
+                        try:
+                            detail = r.json().get("error", {}).get("message", r.text)
+                        except ValueError:
+                            detail = r.text
+                        last_error = f"HTTP {r.status_code}: {str(detail)[:500]}"
+                        if r.status_code not in RETRY_STATUSES:
+                            break
+                if attempt < MAX_ATTEMPTS:
+                    await asyncio.sleep(2 * attempt)
+        raise RuntimeError(f"OpenRouter request failed ({last_error})")
 
     await asyncio.sleep(1.2)
     return f"[Demo {role}] Summary for: {prompt[:80]}..."
@@ -72,23 +95,27 @@ async def run_agents(job_id: str, topic: str) -> None:
     async def send(event: str, data: dict) -> None:
         await q.put(f"event: {event}\ndata: {json.dumps(data)}\n\n")
 
+    current = "researcher"
     try:
         # 1. Researcher Agent
         await send("agent_update", {"id": "researcher", "status": "running"})
-        notes = await ask_llm("Researcher", f"List key facts and trends about: {topic}")
+        notes = await ask_llm("Researcher", f"List 6-8 concise key facts and trends about: {topic}")
         await send("agent_update", {"id": "researcher", "status": "done"})
 
         # 2. Analyst Agent
+        current = "analyst"
         await send("agent_update", {"id": "analyst", "status": "running"})
         analysis = await ask_llm("Analyst", f"Analyze opportunities and risks from:\n{notes}")
         await send("agent_update", {"id": "analyst", "status": "done"})
 
         # 3. Writer Agent
+        current = "writer"
         await send("agent_update", {"id": "writer", "status": "running"})
         if os.getenv("OPENROUTER_API_KEY"):
             report = await ask_llm(
                 "Report Writer",
                 f"Write a clean Markdown report on '{topic}' using:\n{notes}\n\n{analysis}",
+                max_tokens=1400,
             )
         else:
             report = (
@@ -101,9 +128,12 @@ async def run_agents(job_id: str, topic: str) -> None:
         await send("agent_update", {"id": "writer", "status": "done"})
         await send("completed", {"report": report})
     except Exception as e:
+        await send("agent_update", {"id": current, "status": "error"})
         await send("error_event", {"message": str(e) or "Research failed. Check the backend logs."})
     finally:
         await q.put(None)
+        # Drop the job if nobody ever connected to the stream.
+        asyncio.get_running_loop().call_later(JOB_TTL_SECONDS, jobs.pop, job_id, None)
 
 
 @app.get("/health")
@@ -118,7 +148,9 @@ async def start_research(req: ResearchRequest):
         raise HTTPException(status_code=400, detail="Topic is required")
     job_id = str(uuid.uuid4())
     jobs[job_id] = asyncio.Queue()
-    asyncio.create_task(run_agents(job_id, topic))
+    task = asyncio.create_task(run_agents(job_id, topic))
+    background_tasks.add(task)  # keep a reference so it isn't garbage collected
+    task.add_done_callback(background_tasks.discard)
     return {"job_id": job_id}
 
 
@@ -130,9 +162,20 @@ async def stream_research(job_id: str):
     async def event_stream():
         q = jobs[job_id]
         try:
-            while (msg := await q.get()) is not None:
+            while True:
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=HEARTBEAT_SECONDS)
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"  # stops proxies closing an idle stream
+                    continue
+                if msg is None:
+                    break
                 yield msg
         finally:
             jobs.pop(job_id, None)
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
